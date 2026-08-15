@@ -2,98 +2,83 @@
 set -e
 cd "`dirname $0`"
 
-# Common variables
 DIR="${BASH_SOURCE%/*}"
 if [[ ! -d "$DIR" ]]; then DIR="$PWD"; fi
 . "$DIR/incl.sh"
 
-# Check that files exist
 [ -f $TOKEN_CONTRACT_FILE ] || { echo "$TOKEN_CONTRACT_FILE does not exist! Build required"; ./build.sh; }
 [ -f $AMM_CONTRACT_FILE ] || { echo "$AMM_CONTRACT_FILE does not exist! Build required"; ./build.sh; }
 
-# Create/Register contract user accounts for the Token A contract
-USER_TOKEN_A_001=user_001.$TOKEN_A_CONTRACT_ID
-# USER_TOKEN_A_002=user_002.$TOKEN_A_CONTRACT_ID
-# USER_TOKEN_A_003=user_003.$TOKEN_A_CONTRACT_ID
+USER_ID=user_001.$MASTER_ACCOUNT_ID
 
 echo "================================================================"
-echo "Test User 1: $USER_TOKEN_A_001"
+echo "Test user: $USER_ID"
 echo ""
 
-# Prints all accounts for the Token A contract
-echo "[1] - Prints all accounts for the Token A contract before test"
-echo ""
-near view $TOKEN_A_CONTRACT_ID print_accounts
+echo "[1] Create test user account"
+near create-account $USER_ID \
+    --masterAccount $MASTER_ACCOUNT_ID \
+    --initialBalance 5
 
-# Crete a new user account for the Token A contract
-echo "[2]"
-echo ""
+echo "[2] Register user on both token contracts"
 near call $TOKEN_A_CONTRACT_ID \
-    storage_deposit '{ "account_id":"'$USER_TOKEN_A_001'" }' \
+    storage_deposit '{ "account_id":"'$USER_ID'" }' \
     --accountId $MASTER_ACCOUNT_ID \
-    --amount 1
-    # --deposit=1 \
+    --amount 0.1
+near call $TOKEN_B_CONTRACT_ID \
+    storage_deposit '{ "account_id":"'$USER_ID'" }' \
+    --accountId $MASTER_ACCOUNT_ID \
+    --amount 0.1
 
-# Check the balance, for the new account it has to be equal to 0
-echo "[3] - ft_balance_of USER_TOKEN_A_001 before transfer call"
-echo ""
-near view $TOKEN_A_CONTRACT_ID \
-    ft_balance_of '{ "account_id": "'$USER_TOKEN_A_001'" }'
-
-# Ask the Token A contract to transfer 50000000000000000 tokens to the user account
-echo "[4] - Transfer call for the USER_TOKEN_A_001"
-echo ""
+echo "[3] Send Token A to the test user"
 near call $TOKEN_A_CONTRACT_ID \
     ft_transfer '{
-        "receiver_id": "'$USER_TOKEN_A_001'", 
-        "amount": "5000000000000000", 
-        "memo": "ft_transfer for user 1 of token A contract"
+        "receiver_id": "'$USER_ID'",
+        "amount": "'$USER_TOKEN_AMOUNT'",
+        "memo": "seed user with Token A"
         }' \
     --accountId $MASTER_ACCOUNT_ID \
     --depositYocto 1
 
-# Check the balance, for the new account it's equal to 50000000000000000 tokens
-echo "[5] - ft_balance_of USER_TOKEN_A_001 after transfer call"
-echo ""
-near view $TOKEN_A_CONTRACT_ID \
-    ft_balance_of '{ "account_id":"'$USER_TOKEN_A_001'" }'
+near view $TOKEN_A_CONTRACT_ID ft_balance_of '{ "account_id":"'$USER_ID'" }'
 
-# A -> B
-echo "[6] A -> B"
-echo ""
-near call $AMM_CONTRACT_ID \
-    deposit_contract '{
-        "amount":50
+echo "[4] Owner deposits liquidity into the AMM"
+near call $TOKEN_A_CONTRACT_ID \
+    ft_transfer_call '{
+        "receiver_id": "'$AMM_CONTRACT_ID'",
+        "amount": "'$LIQUIDITY_AMOUNT'",
+        "msg": "deposit"
         }' \
-    --accountId=$USER_TOKEN_A_001 \
-    --gas=$GAS_FOR_RESOLVE_TRANSFER
-    #  \
-    # --depositYocto 1
-
-# Prints all accounts for the Token A contract
-echo "[7]"
-echo ""
-near view $TOKEN_A_CONTRACT_ID print_accounts
-
-# Deposit token A, token B directly by the AMM contract
-echo "[8]"
-echo ""
-near call $AMM_CONTRACT_ID deposit_token_contract \
-    '{
-        "token_contract_id":"'$TOKEN_A_CONTRACT_ID'",
-        "amount":5000
-    }' \
     --accountId=$MASTER_ACCOUNT_ID \
-    --gas=$GAS_FOR_RESOLVE_TRANSFER
-near view $AMM_CONTRACT_ID get_metadata
-near view $AMM_CONTRACT_ID get_tokens_ratio
-
-near call $AMM_CONTRACT_ID deposit_token_contract \
-    '{
-        "token_contract_id":"'$TOKEN_B_CONTRACT_ID'",
-        "amount":5000
-    }' \
+    --depositYocto 1 \
+    --gas=$GAS_FOR_FT_CALL
+near call $TOKEN_B_CONTRACT_ID \
+    ft_transfer_call '{
+        "receiver_id": "'$AMM_CONTRACT_ID'",
+        "amount": "'$LIQUIDITY_AMOUNT'",
+        "msg": "deposit"
+        }' \
     --accountId=$MASTER_ACCOUNT_ID \
-    --gas=$GAS_FOR_RESOLVE_TRANSFER
-near view $AMM_CONTRACT_ID get_metadata
+    --depositYocto 1 \
+    --gas=$GAS_FOR_FT_CALL
+
+near view $AMM_CONTRACT_ID get_reserves
 near view $AMM_CONTRACT_ID get_tokens_ratio
+near view $AMM_CONTRACT_ID quote '{ "token_in":"'$TOKEN_A_CONTRACT_ID'", "amount_in":"'$SWAP_AMOUNT'" }'
+
+echo "[5] User swaps Token A for Token B"
+near call $TOKEN_A_CONTRACT_ID \
+    ft_transfer_call '{
+        "receiver_id": "'$AMM_CONTRACT_ID'",
+        "amount": "'$SWAP_AMOUNT'",
+        "msg": "swap"
+        }' \
+    --accountId=$USER_ID \
+    --depositYocto 1 \
+    --gas=$GAS_FOR_FT_CALL
+
+echo "[6] Balances after swap"
+near view $TOKEN_A_CONTRACT_ID ft_balance_of '{ "account_id":"'$USER_ID'" }'
+near view $TOKEN_B_CONTRACT_ID ft_balance_of '{ "account_id":"'$USER_ID'" }'
+near view $AMM_CONTRACT_ID get_reserves
+near view $AMM_CONTRACT_ID tokens_full_info

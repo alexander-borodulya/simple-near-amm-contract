@@ -1,123 +1,106 @@
-use metadata::FungibleTokenMetadata;
-use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
-use near_sdk::collections::LookupMap;
+mod internal;
+
+use near_contract_standards::fungible_token::metadata::FungibleTokenMetadata;
+use near_contract_standards::fungible_token::receiver::FungibleTokenReceiver;
 use near_sdk::json_types::U128;
-use near_sdk::serde::{Deserialize, Serialize};
-use near_sdk::{near_bindgen, AccountId, env, PanicOnDefault, assert_self, log, ext_contract, Balance, require};
+use near_sdk::serde::Deserialize;
+use near_sdk::{
+    env, ext_contract, log, near, require, AccountId, Gas, NearToken, PanicOnDefault, PromiseError,
+    PromiseOrValue,
+};
 
-////////////////////////////////
-/// External
+use crate::internal::get_amount_out;
 
-#[ext_contract(ext_token)]
-trait ExtToken {
-    fn create_wallet(&mut self, sender_id: AccountId, amount: Balance);
-    fn get_metadata(&self) -> FungibleTokenMetadata;
-    fn ft_transfer(
-        &mut self, 
-        receiver_id: AccountId, 
-        amount: U128, 
-        memo: Option<String>);
-    fn transfer_from(&mut self,
-        sender_id: AccountId,
-        receiver_id: AccountId,
-        amount: Balance);
+const GAS_FOR_FT_TRANSFER: Gas = Gas::from_tgas(10);
+const GAS_FOR_CALLBACK: Gas = Gas::from_tgas(10);
+const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
+
+#[allow(dead_code)]
+#[ext_contract(ext_ft)]
+trait ExtFungibleToken {
+    fn ft_metadata(&self) -> FungibleTokenMetadata;
+    fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
 }
 
-#[ext_contract(ext_self)]
-trait ExtSelf {
-    fn on_get_metadata(
-        &mut self,
-        contract_id: AccountId, 
-        #[callback] metadata: FungibleTokenMetadata);
-    fn on_ft_deposit(
-        &mut self,
-        from_balance: Balance,
-        to_balance: Balance,
-        contract_id: AccountId,
-        receiver_id: AccountId,
-        amount: Balance,
-    );
-    fn on_update_balances(
-        &mut self,
-        sender_post_balance: Balance, 
-        receiver_post_balance: Balance
-    );
-}
-
-/// External
-////////////////////////////////
-
-pub mod external;
-pub mod internal;
-pub mod metadata;
-
-#[near_bindgen]
-#[derive(BorshDeserialize, BorshSerialize, Clone, Deserialize, Serialize)]
+#[derive(Clone)]
+#[near(serializers = [json, borsh])]
 pub struct TokenContractInfo {
-    ticker: String,
-    decimals: u8,
+    pub account_id: AccountId,
+    pub ticker: String,
+    pub decimals: u8,
 }
 
-#[near_bindgen]
-#[derive(BorshDeserialize, BorshSerialize, Clone, Deserialize, Serialize)]
+#[derive(Clone)]
+#[near(serializers = [json, borsh])]
 pub struct AmmContractInfo {
-    token_a: TokenContractInfo,
-    token_b: TokenContractInfo,
-    ratio: u128
+    pub token_a: TokenContractInfo,
+    pub token_b: TokenContractInfo,
+    pub reserve_a: U128,
+    pub reserve_b: U128,
+    pub ratio: U128,
 }
 
-#[near_bindgen]
-#[derive(PanicOnDefault, BorshDeserialize, BorshSerialize)]
+enum Action {
+    Deposit,
+    Swap { min_out: u128 },
+}
+
+#[near(contract_state)]
+#[derive(PanicOnDefault)]
 pub struct Contract {
-    owner_id: AccountId, 
+    owner_id: AccountId,
     token_a: AccountId,
-    token_a_meta: FungibleTokenMetadata,
     token_b: AccountId,
-    token_b_meta: FungibleTokenMetadata,
-    tokens_ratio: u128,
-    pub tokens: LookupMap<AccountId, FungibleTokenMetadata>,
+    token_a_symbol: String,
+    token_a_decimals: u8,
+    token_b_symbol: String,
+    token_b_decimals: u8,
+    reserve_a: u128,
+    reserve_b: u128,
 }
 
-#[near_bindgen]
+#[near]
 impl Contract {
     #[init]
     pub fn new(
-        owner_id: AccountId, 
-        token_a_contract_id: AccountId, 
-        token_b_contract_id: AccountId
+        owner_id: AccountId,
+        token_a_contract_id: AccountId,
+        token_b_contract_id: AccountId,
     ) -> Self {
-        assert!(!env::state_exists(), "Contract already initialized: {}", owner_id);
+        require!(!env::state_exists(), "The contract is already initialized");
+        require!(
+            token_a_contract_id != token_b_contract_id,
+            "Token contracts must be different"
+        );
 
         let this = Self {
-            owner_id: owner_id.clone(),
+            owner_id,
             token_a: token_a_contract_id.clone(),
-            token_a_meta: FungibleTokenMetadata::default(),
             token_b: token_b_contract_id.clone(),
-            token_b_meta: FungibleTokenMetadata::default(),
-            tokens_ratio: 0,
-            tokens: LookupMap::new(b"t".to_vec()),
+            token_a_symbol: String::new(),
+            token_a_decimals: 0,
+            token_b_symbol: String::new(),
+            token_b_decimals: 0,
+            reserve_a: 0,
+            reserve_b: 0,
         };
 
-        ext_token::ext(token_a_contract_id.clone()) // External Contract Token instance
-            .get_metadata() // External Metadata Promise
-                .then(ext_self::ext(env::current_account_id()) // External Contract Self
-                    .on_get_metadata(token_a_contract_id.clone()));
-
-        ext_token::ext(token_b_contract_id.clone()) // External Contract Token instance
-            .get_metadata() // External Metadata Promise
-                .then(ext_self::ext(env::current_account_id()) // External Contract Self
-                    .on_get_metadata(token_b_contract_id.clone()));
-
-        // Creates wallet for the AMM in both Token А and Token B contracts
-        ext_token::ext(this.token_a.clone()) // External Contract Token instance
-            .create_wallet(
-                owner_id.clone(), 
-                this.token_a_meta.total_supply
+        ext_ft::ext(token_a_contract_id.clone())
+            .with_static_gas(Gas::from_tgas(5))
+            .ft_metadata()
+            .then(
+                Self::ext(env::current_account_id())
+                    .with_static_gas(Gas::from_tgas(5))
+                    .on_get_metadata(token_a_contract_id),
             );
-        ext_token::ext(this.token_b.clone()) // External Contract Token instance
-            .create_wallet(
-                owner_id.clone(), 
-                this.token_b_meta.total_supply
+
+        ext_ft::ext(token_b_contract_id.clone())
+            .with_static_gas(Gas::from_tgas(5))
+            .ft_metadata()
+            .then(
+                Self::ext(env::current_account_id())
+                    .with_static_gas(Gas::from_tgas(5))
+                    .on_get_metadata(token_b_contract_id),
             );
 
         this
@@ -125,205 +108,415 @@ impl Contract {
 
     #[private]
     pub fn on_get_metadata(
-        &mut self, 
-        contract_id: AccountId, 
-        #[callback] metadata: FungibleTokenMetadata)
-    {
-        assert_self();
-        log!("on_get_metadata: contract_id: {} metadata {:?}", contract_id, metadata);
-        
-        if self.token_a == contract_id {
-            self.token_a_meta = metadata.clone();
-        } else if self.token_b == contract_id {
-            self.token_b_meta = metadata.clone();
+        &mut self,
+        contract_id: AccountId,
+        #[callback_result] result: Result<FungibleTokenMetadata, PromiseError>,
+    ) {
+        let metadata = result.unwrap_or_else(|_| env::panic_str("ft_metadata call failed"));
+        if contract_id == self.token_a {
+            self.token_a_symbol = metadata.symbol;
+            self.token_a_decimals = metadata.decimals;
+        } else if contract_id == self.token_b {
+            self.token_b_symbol = metadata.symbol;
+            self.token_b_decimals = metadata.decimals;
         } else {
-            env::panic_str(format!("Unsupported contract id: {}", contract_id).as_str());
+            env::panic_str("unsupported token contract");
         }
-
-        self.tokens.insert(&contract_id, &metadata);
-
-        self.update_tokens_ratio();
     }
 
-    // Update tokens ratio based on metadata of tokens A and B
-    pub fn update_tokens_ratio(&mut self) -> u128 {
-        let minted_units_token_a = self.token_a_meta.total_supply / 10_u128.pow(self.token_a_meta.decimals.into());
-        let minted_units_token_b = self.token_b_meta.total_supply / 10_u128.pow(self.token_b_meta.decimals.into());
-        self.tokens_ratio = minted_units_token_a * minted_units_token_b;
-        self.get_tokens_ratio()
+    pub fn get_tokens_ratio(&self) -> U128 {
+        U128(self.k())
     }
 
-    // Returns tokens ratio
-    pub fn get_tokens_ratio(&self) -> u128 {
-        self.tokens_ratio
+    pub fn get_reserves(&self) -> (U128, U128) {
+        (U128(self.reserve_a), U128(self.reserve_b))
     }
 
-    // Returns all the metadata: Token A + Token B + tokens ratio
+    pub fn quote(&self, token_in: AccountId, amount_in: U128) -> U128 {
+        let (reserve_in, reserve_out) = self.reserves_for(&token_in);
+        U128(get_amount_out(amount_in.0, reserve_in, reserve_out))
+    }
+
     pub fn tokens_full_info(&self) -> AmmContractInfo {
         AmmContractInfo {
-            token_a: TokenContractInfo {
-                ticker: self.token_a_meta.symbol.clone(),
-                decimals: self.token_a_meta.decimals
-            },
-            token_b: TokenContractInfo {
-                ticker: self.token_b_meta.symbol.clone(),
-                decimals: self.token_b_meta.decimals
-            },
-            ratio: self.get_tokens_ratio()
+            token_a: self.token_info(&self.token_a),
+            token_b: self.token_info(&self.token_b),
+            reserve_a: U128(self.reserve_a),
+            reserve_b: U128(self.reserve_b),
+            ratio: self.get_tokens_ratio(),
         }
     }
 
-    // Reterns a metadata by the token id
     pub fn token_info_by_id(&self, token_contract_id: AccountId) -> TokenContractInfo {
-        if self.token_a == token_contract_id {
-            TokenContractInfo {
-                ticker: self.token_a_meta.symbol.clone(),
-                decimals: self.token_a_meta.decimals
+        self.token_info(&token_contract_id)
+    }
+
+    #[private]
+    pub fn on_swap_complete(
+        &mut self,
+        sender_id: AccountId,
+        token_in: AccountId,
+        token_out: AccountId,
+        amount_in: U128,
+        amount_out: U128,
+        #[callback_result] result: Result<(), PromiseError>,
+    ) {
+        if result.is_ok() {
+            log!(
+                "swap complete: {} sent {} of {}, received {} of {}",
+                sender_id,
+                amount_in.0,
+                token_in,
+                amount_out.0,
+                token_out
+            );
+            return;
+        }
+
+        log!("swap output transfer failed; refunding input");
+        self.sub_reserve(&token_in, amount_in.0);
+        self.add_reserve(&token_out, amount_out.0);
+
+        ext_ft::ext(token_in)
+            .with_attached_deposit(ONE_YOCTO)
+            .with_static_gas(GAS_FOR_FT_TRANSFER)
+            .ft_transfer(sender_id, amount_in, Some("swap refund".to_string()));
+    }
+}
+
+#[near]
+impl FungibleTokenReceiver for Contract {
+    fn ft_on_transfer(
+        &mut self,
+        sender_id: AccountId,
+        amount: U128,
+        msg: String,
+    ) -> PromiseOrValue<U128> {
+        let token_in = env::predecessor_account_id();
+        require!(
+            token_in == self.token_a || token_in == self.token_b,
+            "unsupported token contract"
+        );
+        require!(amount.0 > 0, "amount must be positive");
+
+        match parse_action(&msg) {
+            Action::Deposit => {
+                require!(
+                    sender_id == self.owner_id,
+                    "only the owner can deposit liquidity"
+                );
+                self.add_reserve(&token_in, amount.0);
+                log!(
+                    "deposited {} of {} from owner; reserves a={} b={}",
+                    amount.0,
+                    token_in,
+                    self.reserve_a,
+                    self.reserve_b
+                );
+                PromiseOrValue::Value(U128(0))
             }
-        } else if self.token_b == token_contract_id {
+            Action::Swap { min_out } => {
+                self.swap(sender_id, token_in, amount.0, min_out);
+                PromiseOrValue::Value(U128(0))
+            }
+        }
+    }
+}
+
+impl Contract {
+    fn k(&self) -> u128 {
+        self.reserve_a.checked_mul(self.reserve_b).unwrap_or(0)
+    }
+
+    fn token_info(&self, token_contract_id: &AccountId) -> TokenContractInfo {
+        if *token_contract_id == self.token_a {
             TokenContractInfo {
-                ticker: self.token_b_meta.symbol.clone(),
-                decimals: self.token_b_meta.decimals
+                account_id: self.token_a.clone(),
+                ticker: self.token_a_symbol.clone(),
+                decimals: self.token_a_decimals,
+            }
+        } else if *token_contract_id == self.token_b {
+            TokenContractInfo {
+                account_id: self.token_b.clone(),
+                ticker: self.token_b_symbol.clone(),
+                decimals: self.token_b_decimals,
             }
         } else {
-            env::panic_str(format!("Unsupported token contract id: {}", token_contract_id).as_str());
+            env::panic_str("unsupported token contract");
         }
     }
 
-    // Send tokens A, in return, receives token B...
-    pub fn deposit_contract(&self, amount: Balance) {
-        // The function that returns opposite token contract id
-        let get_return_contract_id = |contract_id: AccountId| -> AccountId {
-            if self.token_a == contract_id {
-                self.token_b.clone()
-            } else if self.token_b == contract_id {
-                self.token_a.clone()
-            } else {
-                env::panic_str(format!("Unsupported token contract id: {}", contract_id).as_str());
-            }
-        };
+    fn token_out(&self, token_in: &AccountId) -> AccountId {
+        if *token_in == self.token_a {
+            self.token_b.clone()
+        } else if *token_in == self.token_b {
+            self.token_a.clone()
+        } else {
+            env::panic_str("unsupported token contract");
+        }
+    }
 
-        let sender_id = env::predecessor_account_id();
+    fn reserves_for(&self, token_in: &AccountId) -> (u128, u128) {
+        if *token_in == self.token_a {
+            (self.reserve_a, self.reserve_b)
+        } else if *token_in == self.token_b {
+            (self.reserve_b, self.reserve_a)
+        } else {
+            env::panic_str("unsupported token contract");
+        }
+    }
 
-        // Evaluate opposite token contract
-        let contract_id_for_the_return = get_return_contract_id(sender_id.clone());
+    fn add_reserve(&mut self, token: &AccountId, amount: u128) {
+        if *token == self.token_a {
+            self.reserve_a = self.reserve_a.checked_add(amount).expect("overflow");
+        } else if *token == self.token_b {
+            self.reserve_b = self.reserve_b.checked_add(amount).expect("overflow");
+        } else {
+            env::panic_str("unsupported token contract");
+        }
+    }
 
-        // Get metadata for token contracts
-        let sender_token_meta = self.tokens
-            .get(&sender_id)
-            .unwrap_or_else(|| env::panic_str(format!("deposit_contract: unknown token contract: {}", &sender_id).as_str()));
-        let return_token_meta = self.tokens
-            .get(&sender_id)
-            .unwrap_or_else(|| env::panic_str(format!("deposit_contract: unknown token contract: {}", &sender_id).as_str()));
+    fn sub_reserve(&mut self, token: &AccountId, amount: u128) {
+        if *token == self.token_a {
+            self.reserve_a = self
+                .reserve_a
+                .checked_sub(amount)
+                .expect("insufficient reserve");
+        } else if *token == self.token_b {
+            self.reserve_b = self
+                .reserve_b
+                .checked_sub(amount)
+                .expect("insufficient reserve");
+        } else {
+            env::panic_str("unsupported token contract");
+        }
+    }
 
-        // Total decimal units
-        let sender_decimal = 10_u128.pow(sender_token_meta.decimals as u32);
-        let receiver_decimal = 10_u128.pow(return_token_meta.decimals as u32);
+    fn swap(&mut self, sender_id: AccountId, token_in: AccountId, amount_in: u128, min_out: u128) {
+        let token_out = self.token_out(&token_in);
+        let (reserve_in, reserve_out) = self.reserves_for(&token_in);
+        let amount_out = get_amount_out(amount_in, reserve_in, reserve_out);
+        require!(amount_out >= min_out, "slippage: output is below min_out");
 
-        // Total tokens amount
-        let sender_tokens_amount = amount * sender_decimal; // A or B
+        self.add_reserve(&token_in, amount_in);
+        self.sub_reserve(&token_out, amount_out);
 
-        let sender_post_amount = sender_tokens_amount + sender_token_meta.total_supply;
-
-        let receiver_post_amount = self.tokens_ratio / (sender_post_amount / sender_decimal) * receiver_decimal;
-
-        let receiver_tokens_amount = return_token_meta.total_supply - receiver_post_amount; // B or A
-        
-        // ext_token::ext(contract_id_for_the_return.clone())
-        ext_token::ext(self.token_a.clone())
-            .transfer_from(sender_id.clone(), env::current_account_id(), sender_tokens_amount)
+        ext_ft::ext(token_out.clone())
+            .with_attached_deposit(ONE_YOCTO)
+            .with_static_gas(GAS_FOR_FT_TRANSFER)
+            .ft_transfer(
+                sender_id.clone(),
+                U128(amount_out),
+                Some("amm swap".to_string()),
+            )
             .then(
-                ext_self::ext(env::current_account_id())
-                    .on_ft_deposit(
-                        sender_post_amount,
-                        receiver_post_amount,
-                        contract_id_for_the_return,
+                Self::ext(env::current_account_id())
+                    .with_static_gas(GAS_FOR_CALLBACK)
+                    .on_swap_complete(
                         sender_id,
-                        receiver_tokens_amount,
+                        token_in,
+                        token_out,
+                        U128(amount_in),
+                        U128(amount_out),
                     ),
             );
     }
+}
 
-    pub fn on_fn_transfer(&self) {
-        log!("AMM: on_fn_transfer: TODO implementation...");
+fn parse_action(msg: &str) -> Action {
+    let trimmed = msg.trim();
+    if trimmed.eq_ignore_ascii_case("deposit") {
+        return Action::Deposit;
+    }
+    if trimmed.eq_ignore_ascii_case("swap") || trimmed.is_empty() {
+        return Action::Swap { min_out: 0 };
     }
 
-    pub fn on_ft_deposit(
-        &mut self,
-        from_balance: Balance,
-        to_balance: Balance,
-        contract_id: AccountId,
-        receiver_id: AccountId,
-        amount: Balance,
+    #[derive(Deserialize)]
+    #[serde(crate = "near_sdk::serde")]
+    struct ActionMsg {
+        action: String,
+        min_out: Option<U128>,
+    }
+
+    let parsed: ActionMsg =
+        near_sdk::serde_json::from_str(trimmed).unwrap_or_else(|_| env::panic_str("invalid msg"));
+    match parsed.action.to_ascii_lowercase().as_str() {
+        "deposit" => Action::Deposit,
+        "swap" => Action::Swap {
+            min_out: parsed.min_out.map(|value| value.0).unwrap_or(0),
+        },
+        _ => env::panic_str("unknown action"),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use near_sdk::test_utils::{accounts, VMContextBuilder};
+    use near_sdk::testing_env;
+
+    fn get_context(predecessor_account_id: AccountId) -> VMContextBuilder {
+        let mut builder = VMContextBuilder::new();
+        builder
+            .current_account_id(accounts(0))
+            .signer_account_id(predecessor_account_id.clone())
+            .predecessor_account_id(predecessor_account_id)
+            .account_balance(NearToken::from_near(10));
+        builder
+    }
+
+    fn metadata(symbol: &str) -> FungibleTokenMetadata {
+        FungibleTokenMetadata {
+            spec: "ft-1.0.0".to_string(),
+            name: symbol.to_string(),
+            symbol: symbol.to_string(),
+            icon: None,
+            reference: None,
+            reference_hash: None,
+            decimals: 18,
+        }
+    }
+
+    fn setup() -> (Contract, VMContextBuilder) {
+        let mut context = get_context(accounts(0));
+        testing_env!(context.build());
+        let mut contract = Contract::new(accounts(1), accounts(2), accounts(3));
+
+        testing_env!(context.predecessor_account_id(accounts(0)).build());
+        contract.on_get_metadata(accounts(2), Ok(metadata("TKNA")));
+        contract.on_get_metadata(accounts(3), Ok(metadata("TKNB")));
+        (contract, context)
+    }
+
+    fn deposit_owner(
+        contract: &mut Contract,
+        context: &mut VMContextBuilder,
+        token: AccountId,
+        amount: u128,
     ) {
-        require!(env::predecessor_account_id() == env::current_account_id(), "Calling from another context is not allowed");
-        ext_token::ext(contract_id)
-            .transfer_from(env::current_account_id(), receiver_id, amount)
-            .then(
-                ext_self::ext(env::current_account_id())
-                    .on_update_balances(from_balance, to_balance),
-            );
+        testing_env!(context.predecessor_account_id(token).build());
+        contract.ft_on_transfer(accounts(1), U128(amount), "deposit".to_string());
     }
 
-    // pub fn callback_update_tickers(&mut self, a_ticker_after: Balance, b_ticker_after: Balance) {
-    pub fn on_update_balances(
-        &mut self,
-        sender_post_balance: Balance, 
-        receiver_post_balance: Balance
-    ) {
-        require!(env::predecessor_account_id() == env::current_account_id(), "Calling from another context is not allowed");
-        self.token_a_meta.total_supply = sender_post_balance;
-        self.token_b_meta.total_supply = receiver_post_balance;
-        self.update_tokens_ratio();
+    #[test]
+    fn init_and_metadata() {
+        let (contract, _) = setup();
+        let info = contract.tokens_full_info();
+        assert_eq!(info.token_a.ticker, "TKNA");
+        assert_eq!(info.token_b.ticker, "TKNB");
+        assert_eq!(info.token_a.decimals, 18);
+        assert_eq!(info.reserve_a.0, 0);
+        assert_eq!(info.ratio.0, 0);
     }
 
-    /// The owner of the contract can transfer a certain amount of tokens A or B to the contract account, thereby changing the ratio K.
-    #[payable]
-    pub fn deposit_token_contract(
-        &mut self, 
-        token_contract_id: AccountId,
-        amount: Balance)
-    {
-        require!(env::predecessor_account_id() == self.owner_id, "Calling from another context is not allowed");
+    #[test]
+    fn owner_deposit_sets_reserves() {
+        let (mut contract, mut context) = setup();
+        deposit_owner(&mut contract, &mut context, accounts(2), 1_000);
+        deposit_owner(&mut contract, &mut context, accounts(3), 2_000);
+        assert_eq!(contract.get_reserves(), (U128(1_000), U128(2_000)));
+        assert_eq!(contract.get_tokens_ratio().0, 2_000_000);
+    }
 
-        let d = if token_contract_id == self.token_a {
-            10_u128.pow(self.token_a_meta.decimals as u32)
-        } else if token_contract_id == self.token_b {
-            10_u128.pow(self.token_b_meta.decimals as u32)
-        } else {
-            env::panic_str(format!("Unsupported token contract: {}", token_contract_id).as_str());
-        };
+    #[test]
+    fn swap_a_for_b_updates_reserves() {
+        let (mut contract, mut context) = setup();
+        deposit_owner(&mut contract, &mut context, accounts(2), 1_000);
+        deposit_owner(&mut contract, &mut context, accounts(3), 1_000);
 
-        let token_supply = if token_contract_id == self.token_a {
-            self.token_a_meta.total_supply
-        } else if token_contract_id == self.token_b {
-            self.token_b_meta.total_supply
-        } else {
-            env::panic_str(format!("Unsupported token contract: {}", token_contract_id).as_str());
-        };
+        testing_env!(context.predecessor_account_id(accounts(2)).build());
+        contract.ft_on_transfer(accounts(4), U128(10), "swap".to_string());
 
-        let final_amout_for_transfer = amount * d;
+        let (reserve_a, reserve_b) = contract.get_reserves();
+        assert_eq!(reserve_a.0, 1_010);
+        assert_eq!(reserve_b.0, 991);
+        assert!(contract.get_tokens_ratio().0 >= 1_000_000);
+    }
 
-        let post_amount = amount * token_supply;
+    #[test]
+    fn swap_b_for_a() {
+        let (mut contract, mut context) = setup();
+        deposit_owner(&mut contract, &mut context, accounts(2), 1_000);
+        deposit_owner(&mut contract, &mut context, accounts(3), 1_000);
 
-        let opposite_post_amount = if token_contract_id == self.token_a {
-            self.token_b_meta.total_supply
-        } else if token_contract_id == self.token_b {
-            self.token_a_meta.total_supply
-        } else {
-            env::panic_str(format!("Unsupported token contract: {}", token_contract_id).as_str());
-        };
-        
-        ext_token::ext(token_contract_id.clone())
-            .transfer_from(
-                self.owner_id.clone(), 
-                env::current_account_id(), 
-                final_amout_for_transfer)
-            .then(
-                ext_self::ext(env::current_account_id())
-                    .on_update_balances(
-                        post_amount, 
-                        opposite_post_amount),
-            );
+        testing_env!(context.predecessor_account_id(accounts(3)).build());
+        contract.ft_on_transfer(
+            accounts(4),
+            U128(10),
+            r#"{"action":"swap","min_out":"1"}"#.to_string(),
+        );
+
+        let (reserve_a, reserve_b) = contract.get_reserves();
+        assert_eq!(reserve_a.0, 991);
+        assert_eq!(reserve_b.0, 1_010);
+    }
+
+    #[test]
+    fn quote_matches_swap() {
+        let (mut contract, mut context) = setup();
+        deposit_owner(&mut contract, &mut context, accounts(2), 1_000);
+        deposit_owner(&mut contract, &mut context, accounts(3), 1_000);
+        assert_eq!(contract.quote(accounts(2), U128(10)).0, 9);
+    }
+
+    #[test]
+    #[should_panic(expected = "only the owner can deposit liquidity")]
+    fn non_owner_deposit_rejected() {
+        let (mut contract, mut context) = setup();
+        testing_env!(context.predecessor_account_id(accounts(2)).build());
+        contract.ft_on_transfer(accounts(4), U128(10), "deposit".to_string());
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported token contract")]
+    fn unknown_token_rejected() {
+        let (mut contract, mut context) = setup();
+        testing_env!(context.predecessor_account_id(accounts(4)).build());
+        contract.ft_on_transfer(accounts(1), U128(10), "deposit".to_string());
+    }
+
+    #[test]
+    #[should_panic(expected = "empty pool")]
+    fn swap_empty_pool_rejected() {
+        let (mut contract, mut context) = setup();
+        testing_env!(context.predecessor_account_id(accounts(2)).build());
+        contract.ft_on_transfer(accounts(4), U128(10), "swap".to_string());
+    }
+
+    #[test]
+    #[should_panic(expected = "slippage: output is below min_out")]
+    fn swap_min_out_rejected() {
+        let (mut contract, mut context) = setup();
+        deposit_owner(&mut contract, &mut context, accounts(2), 1_000);
+        deposit_owner(&mut contract, &mut context, accounts(3), 1_000);
+        testing_env!(context.predecessor_account_id(accounts(2)).build());
+        contract.ft_on_transfer(
+            accounts(4),
+            U128(10),
+            r#"{"action":"swap","min_out":"1000"}"#.to_string(),
+        );
+    }
+
+    #[test]
+    fn refund_restores_reserves() {
+        let (mut contract, mut context) = setup();
+        deposit_owner(&mut contract, &mut context, accounts(2), 1_000);
+        deposit_owner(&mut contract, &mut context, accounts(3), 1_000);
+
+        testing_env!(context.predecessor_account_id(accounts(2)).build());
+        contract.ft_on_transfer(accounts(4), U128(10), "swap".to_string());
+        assert_eq!(contract.get_reserves(), (U128(1_010), U128(991)));
+
+        testing_env!(context.predecessor_account_id(accounts(0)).build());
+        contract.on_swap_complete(
+            accounts(4),
+            accounts(2),
+            accounts(3),
+            U128(10),
+            U128(9),
+            Err(PromiseError::Failed),
+        );
+        assert_eq!(contract.get_reserves(), (U128(1_000), U128(1_000)));
     }
 }
