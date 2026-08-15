@@ -1,173 +1,211 @@
-# Initialize CLI step
+# Initialize CLI
 
-The first step is `near login` CLI command, which will redirect to NEAR Wallet where the creation of a full-access key should be confirmed.
+The first step is `near login`, which redirects to a NEAR Wallet so a full-access key can be confirmed.
 
+Set the testnet root account before running any script:
+
+```
+export MASTER_ACCOUNT_ID=<your-account>.testnet
+```
 
 # Required accounts
 
-`MASTER_ACCOUNT_ID=<root-amm-account-id>.testnet` - Top Level Account that manages all the contracts accounts.
+`MASTER_ACCOUNT_ID` - Top-level account that owns the contract subaccounts.
 
-`TOKEN_A_CONTRACT_ID=token_a.$MASTER_ACCOUNT_ID` - Subaccount id for the Token A contract.
+`TOKEN_A_CONTRACT_ID=token_a.$MASTER_ACCOUNT_ID` - Token A contract.
 
-`TOKEN_B_CONTRACT_ID=token_b.$MASTER_ACCOUNT_ID` - Subaccount id for the Token B contract.
+`TOKEN_B_CONTRACT_ID=token_b.$MASTER_ACCOUNT_ID` - Token B contract.
 
-`AMM_CONTRACT_ID=amm_contract.$MASTER_ACCOUNT_ID` - Subaccount id for the AMM contract.
+`AMM_CONTRACT_ID=amm_contract.$MASTER_ACCOUNT_ID` - AMM contract.
+
+Amounts, decimals, and gas are defined in `incl.sh`.
 
 # Create subaccounts
+
 ```
-# Create token A, token B
 near create-account $TOKEN_A_CONTRACT_ID --masterAccount $MASTER_ACCOUNT_ID --initialBalance $DEFAULT_INITIAL_BALANCE_NEAR
 near create-account $TOKEN_B_CONTRACT_ID --masterAccount $MASTER_ACCOUNT_ID --initialBalance $DEFAULT_INITIAL_BALANCE_NEAR
-
-# Create AMM account
 near create-account $AMM_CONTRACT_ID \
     --masterAccount $MASTER_ACCOUNT_ID \
     --initialBalance $DEFAULT_INITIAL_BALANCE_NEAR
 ```
 
 # Deploy contracts
+
 ```
-# Deploy token A, token B
 near deploy $TOKEN_A_CONTRACT_ID --wasmFile=$TOKEN_CONTRACT_FILE
 near deploy $TOKEN_B_CONTRACT_ID --wasmFile=$TOKEN_CONTRACT_FILE
-
-# Deploy AMM account
 near deploy $AMM_CONTRACT_ID --wasmFile=$AMM_CONTRACT_FILE
-
 ```
 
 # Initialize contracts
 
-Initialize token A, token B and AMM account with the metadata provided by the user of the contract
 ```
 near call $TOKEN_A_CONTRACT_ID \
     new '{
-        "owner_id":"'$MASTER_ACCOUNT_ID'", 
-        "name":"Token A", 
-        "symbol":"tkn_A", 
-        "total_supply":"'$TOKEN_A_TOTAL_SUPPLY'", 
+        "owner_id":"'$MASTER_ACCOUNT_ID'",
+        "name":"Token A",
+        "symbol":"TKNA",
+        "total_supply":"'$TOKEN_A_TOTAL_SUPPLY'",
         "decimals": '$TOKEN_A_DECIMALS'
         }' \
     --accountId=$MASTER_ACCOUNT_ID
 
 near call $TOKEN_B_CONTRACT_ID \
     new '{
-        "owner_id":"'$MASTER_ACCOUNT_ID'", 
-        "name":"Token B", 
-        "symbol":"tkn_B", 
-        "total_supply":"'$TOKEN_B_TOTAL_SUPPLY'", 
+        "owner_id":"'$MASTER_ACCOUNT_ID'",
+        "name":"Token B",
+        "symbol":"TKNB",
+        "total_supply":"'$TOKEN_B_TOTAL_SUPPLY'",
         "decimals": '$TOKEN_B_DECIMALS'
         }' \
     --accountId=$MASTER_ACCOUNT_ID
-```
 
-Initialize AMM account
-```
 near call $AMM_CONTRACT_ID \
     new '{
-        "owner_id":"'$MASTER_ACCOUNT_ID'", 
-        "token_a_contract_id":"'$TOKEN_A_CONTRACT_ID'", 
+        "owner_id":"'$MASTER_ACCOUNT_ID'",
+        "token_a_contract_id":"'$TOKEN_A_CONTRACT_ID'",
         "token_b_contract_id":"'$TOKEN_B_CONTRACT_ID'"
         }' \
     --accountId=$MASTER_ACCOUNT_ID \
-    --gas=$GAS_FOR_RESOLVE_TRANSFER
+    --gas=$GAS_FOR_FT_CALL
 ```
 
-# Test Environment
+Register the AMM on both token contracts so it can receive deposits and swaps:
 
-`USER_TOKEN_A_001=user_001.$TOKEN_A_CONTRACT_ID` - Subaccount of the Token A contract that will be used for deposit and transfer to tokens.
-
-The first step for this account is to create a record in the Token A contract:
 ```
 near call $TOKEN_A_CONTRACT_ID \
-    storage_deposit '{ "account_id":"'$USER_TOKEN_A_001'" }' \
+    storage_deposit '{ "account_id":"'$AMM_CONTRACT_ID'" }' \
     --accountId $MASTER_ACCOUNT_ID \
-    --amount 1
+    --amount 0.1
+near call $TOKEN_B_CONTRACT_ID \
+    storage_deposit '{ "account_id":"'$AMM_CONTRACT_ID'" }' \
+    --accountId $MASTER_ACCOUNT_ID \
+    --amount 0.1
 ```
 
-The following steps is to send some tokens to the USER_TOKEN_A_001 account:
+# How the AMM works
+
+The pool uses constant product with a 0.3% fee: `amount_out = (amount_in * 997 * reserve_out) / (reserve_in * 1000 + amount_in * 997)`.
+
+Reserves are the AMM's own token balances, not each token's total supply.
+
+Users never approve a privileged pull. They send tokens with `ft_transfer_call`:
+
+- `msg: "deposit"` - owner adds liquidity (Token A or Token B)
+- `msg: "swap"` - swap the sent token for the other token
+- `msg: {"action":"swap","min_out":"1"}` - swap with slippage protection
+
+If the output transfer fails, the AMM restores reserves and refunds the input.
+
+The receiver of a swap must already be registered (`storage_deposit`) on the output token contract.
+
+# Seed liquidity and swap
+
 ```
+near call $TOKEN_A_CONTRACT_ID \
+    ft_transfer_call '{
+        "receiver_id": "'$AMM_CONTRACT_ID'",
+        "amount": "'$LIQUIDITY_AMOUNT'",
+        "msg": "deposit"
+        }' \
+    --accountId=$MASTER_ACCOUNT_ID \
+    --depositYocto 1 \
+    --gas=$GAS_FOR_FT_CALL
+
+near call $TOKEN_B_CONTRACT_ID \
+    ft_transfer_call '{
+        "receiver_id": "'$AMM_CONTRACT_ID'",
+        "amount": "'$LIQUIDITY_AMOUNT'",
+        "msg": "deposit"
+        }' \
+    --accountId=$MASTER_ACCOUNT_ID \
+    --depositYocto 1 \
+    --gas=$GAS_FOR_FT_CALL
+```
+
+Register a user on both tokens, send them Token A, then swap:
+
+```
+near call $TOKEN_A_CONTRACT_ID \
+    storage_deposit '{ "account_id":"'$USER_ID'" }' \
+    --accountId $MASTER_ACCOUNT_ID \
+    --amount 0.1
+near call $TOKEN_B_CONTRACT_ID \
+    storage_deposit '{ "account_id":"'$USER_ID'" }' \
+    --accountId $MASTER_ACCOUNT_ID \
+    --amount 0.1
+
 near call $TOKEN_A_CONTRACT_ID \
     ft_transfer '{
-        "receiver_id": "'$USER_TOKEN_A_001'", 
-        "amount": "5000000000000000", 
-        "memo": "ft_transfer for user 1 of token A contract"
+        "receiver_id": "'$USER_ID'",
+        "amount": "'$USER_TOKEN_AMOUNT'"
         }' \
     --accountId $MASTER_ACCOUNT_ID \
     --depositYocto 1
+
+near view $AMM_CONTRACT_ID quote '{ "token_in":"'$TOKEN_A_CONTRACT_ID'", "amount_in":"'$SWAP_AMOUNT'" }'
+
+near call $TOKEN_A_CONTRACT_ID \
+    ft_transfer_call '{
+        "receiver_id": "'$AMM_CONTRACT_ID'",
+        "amount": "'$SWAP_AMOUNT'",
+        "msg": "swap"
+        }' \
+    --accountId=$USER_ID \
+    --depositYocto 1 \
+    --gas=$GAS_FOR_FT_CALL
 ```
 
-After the sending tokens, the number of received tokens should be received by:
-```
-near view $TOKEN_A_CONTRACT_ID \
-    ft_balance_of '{ "account_id":"'$USER_TOKEN_A_001'" }'
+View helpers:
 
-```
-
-The main function of AMM contract that exchanges Token A to the Token B for the USER_TOKEN_A_001 account:
-```
-near call $AMM_CONTRACT_ID deposit_token_contract \
-    '{
-        "token_contract_id":"'$TOKEN_A_CONTRACT_ID'",
-        "amount":5000
-    }' \
-    --accountId=$MASTER_ACCOUNT_ID \
-    --gas=$GAS_FOR_RESOLVE_TRANSFER
-```
-
-The methods for getting information about the contract:
 ```
 near view $AMM_CONTRACT_ID tokens_full_info
 near view $AMM_CONTRACT_ID token_info_by_id '{ "token_contract_id":"'$TOKEN_A_CONTRACT_ID'" }'
-near view $AMM_CONTRACT_ID token_info_by_id '{ "token_contract_id":"'$TOKEN_B_CONTRACT_ID'" }'
 near view $AMM_CONTRACT_ID get_tokens_ratio
-```
-
-AMM method that directly deposits specified token contracts:
-```
-# TOKEN A:
-near call $AMM_CONTRACT_ID deposit_token_contract \
-    '{
-        "token_contract_id":"'$TOKEN_A_CONTRACT_ID'",
-        "amount":5000
-    }' \
-    --accountId=$MASTER_ACCOUNT_ID \
-    --gas=$GAS_FOR_RESOLVE_TRANSFER
-
-# TOKEN B:
-near call $AMM_CONTRACT_ID deposit_token_contract \
-    '{
-        "token_contract_id":"'$TOKEN_B_CONTRACT_ID'",
-        "amount":5000
-    }' \
-    --accountId=$MASTER_ACCOUNT_ID \
-    --gas=$GAS_FOR_RESOLVE_TRANSFER
+near view $AMM_CONTRACT_ID get_reserves
 ```
 
 # Testing
-Unit tests can be run by `cargo test` command.
 
-# Usefull scripts
-All the accounts and common variables are defined in the `incl.sh` file.
+Requires Rust 1.93 (see `rust-toolchain.toml`).
 
-Described steps above might be reproduced by running `./test_all.sh` script.
+Unit tests:
 
-- `build.sh` - Builds all contracts (token and AMM);
-- `deploy_all.sh` - Deploys both Token and AMM contracts;
-- `deploy_amm.sh` - Deploys AMM contract only;
-- `deploy_tokens.sh` - Deploys Token contract only;
-- `incl.sh` - Common variables;
+```
+cargo test
+```
 
-Deletes already deployed contract, rebuilds contract, deploys a contract again:
+CLI flow after deploy:
+
+```
+export MASTER_ACCOUNT_ID=<your-account>.testnet
+./test_all.sh
+```
+
+# Scripts
+
+Accounts and amounts are defined in `incl.sh`.
+
+- `build.sh` - Builds token and AMM wasm
+- `deploy_all.sh` - Deploys token and AMM contracts
+- `deploy_amm.sh` - Deploys AMM only
+- `deploy_tokens.sh` - Deploys tokens only
+- `incl.sh` - Shared variables
+
+Delete, rebuild, and deploy again:
+
 - `redeploy_all.sh`
 - `redeploy_amm.sh`
 - `redeploy_tokens.sh`
 
-Deletes already deployed contract:
+Delete deployed contracts:
+
 - `reset_all.sh`
 - `reset_amm.sh`
 - `reset_tokens.sh`
 
-Simple CLI tests:
+CLI checks:
+
 - `test_all.sh`
 - `test_metadata.sh`
